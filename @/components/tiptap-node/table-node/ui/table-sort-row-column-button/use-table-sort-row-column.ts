@@ -2,7 +2,7 @@
 
 import { useCallback, useMemo } from "react"
 import type { Editor } from "@tiptap/react"
-import type { Node } from "@tiptap/pm/model"
+import { Fragment, type Node } from "@tiptap/pm/model"
 
 // --- Hooks ---
 import { useTiptapEditor } from "@/hooks/use-tiptap-editor"
@@ -11,7 +11,6 @@ import { useTiptapEditor } from "@/hooks/use-tiptap-editor"
 import { isExtensionAvailable } from "@/lib/tiptap-utils"
 import type { Orientation } from "@/components/tiptap-node/table-node/lib/tiptap-table-utils"
 import {
-  type CellInfo,
   getTable,
   getTableSelectionType,
   getRowOrColumnCells,
@@ -94,7 +93,11 @@ function isCellHeader(cellNode: Node | null): boolean {
 }
 
 /**
- * Extract text content from a cell node for sorting comparison
+ * Extract a sortable string from a cell node.
+ *
+ * Handles plain text as well as inline atom nodes like `tableCheckbox`
+ * (checked → "1", unchecked → "0") so that checkbox-only columns
+ * produce distinguishable sort keys.
  */
 function getCellSortText(cellNode: Node | null): string {
   if (!cellNode) return ""
@@ -103,23 +106,13 @@ function getCellSortText(cellNode: Node | null): string {
   cellNode.descendants((node) => {
     if (node.isText) {
       text += node.text || ""
+    } else if (node.type.name === "tableCheckbox") {
+      text += node.attrs.checked ? "1" : "0"
     }
     return true
   })
 
   return text.trim().toLowerCase()
-}
-
-/**
- * Create a sortable item with all necessary data for restoration
- */
-interface SortableCell {
-  sortText: string
-  originalNode: Node | null
-  cellInfo: CellInfo
-  originalIndex: number
-  isHeader: boolean
-  isEmpty: boolean
 }
 
 /**
@@ -149,29 +142,31 @@ function canSortRowColumn({
     const table = getTable(editor, tablePos)
     if (!table) return false
 
+    const uniqueCellCount = new Set(table.map.map).size
+    if (uniqueCellCount < table.map.width * table.map.height) {
+      return false
+    }
+
     const cellData = getRowOrColumnCells(editor, index, orientation, tablePos)
+    const effectiveOrientation = cellData.orientation || orientation
 
-    // Need at least 2 items to sort
-    if (cellData.orientation === "row") {
+    if (effectiveOrientation === "row") {
       if (table.map.width < 2) return false
-    } else {
+    } else if (effectiveOrientation === "column") {
       if (table.map.height < 2) return false
-    }
-
-    if (cellData.mergedCells.length > 0) {
+    } else {
       return false
     }
 
-    // Check if there's actual content to sort (excluding headers)
-    const hasContent = cellData.cells.some(
-      (cellInfo) =>
-        cellInfo.node &&
-        !isCellHeader(cellInfo.node) &&
-        !isCellEmpty(cellInfo.node)
-    )
-
-    if (!hasContent) {
-      return false
+    // When cells are available, verify at least 2 are non-header (sortable).
+    // When cells couldn't be resolved (index is undefined and no
+    // CellSelection), the dimension check above is sufficient — the actual
+    // sort resolves the index from the selection at click time.
+    if (cellData.cells.length > 0) {
+      const sortableCount = cellData.cells.filter(
+        (cellInfo) => cellInfo.node && !isCellHeader(cellInfo.node)
+      ).length
+      if (sortableCount < 2) return false
     }
 
     return true
@@ -181,7 +176,13 @@ function canSortRowColumn({
 }
 
 /**
- * Executes the row/column sort in the editor while preserving marks and attributes.
+ * Executes the row/column sort in the editor.
+ *
+ * - **Column sort:** rearranges entire table rows based on the sorted column's
+ *   cell values, so every column moves together with its row.
+ * - **Row sort:** rearranges columns across every row based on the sorted row's
+ *   cell values.
+ *
  * Header cells are excluded from sorting and remain in their original positions.
  * Empty cells are always sorted to the end.
  */
@@ -205,101 +206,126 @@ function tableSortRowColumn({
     const { state, view } = editor
     const tr = state.tr
 
+    const table = getTable(editor, tablePos)
+    if (!table) return false
+
+    const tableNode = table.node
     const cellData = getRowOrColumnCells(editor, index, orientation, tablePos)
+    const resolvedOrientation = cellData.orientation
+    const resolvedIndex = cellData.index
 
-    if (cellData.mergedCells.length > 0) {
-      console.warn(`Cannot sort ${orientation} ${index}: contains merged cells`)
-      return false
-    }
+    if (!resolvedOrientation || resolvedIndex === undefined) return false
 
-    if (cellData.cells.length < 2) {
-      return false
-    }
-
-    // Create sortable items, marking headers, data cells, and empty cells
-    const allItems: SortableCell[] = cellData.cells.map(
-      (cellInfo, originalIndex) => {
-        const isHeader = isCellHeader(cellInfo.node)
-        const isEmpty = cellInfo.node ? isCellEmpty(cellInfo.node) : true
-        return {
-          sortText: getCellSortText(cellInfo.node),
-          originalNode: cellInfo.node,
-          cellInfo,
-          originalIndex,
-          isHeader,
-          isEmpty,
-        }
-      }
-    )
-
-    const dataItems = allItems.filter((item) => !item.isHeader)
-
-    if (dataItems.length < 2) {
-      console.log("No sortable data cells found (excluding headers)")
-      return false
-    }
-
-    // Sort data items with special handling for empty cells
-    dataItems.sort((a, b) => {
-      // Empty cells always go to the end, regardless of sort direction
+    const compareCells = (
+      a: { sortText: string; isEmpty: boolean },
+      b: { sortText: string; isEmpty: boolean }
+    ) => {
       if (a.isEmpty && !b.isEmpty) return 1
       if (!a.isEmpty && b.isEmpty) return -1
       if (a.isEmpty && b.isEmpty) return 0
 
-      // For non-empty cells, sort normally
       const comparison = a.sortText.localeCompare(b.sortText, undefined, {
         sensitivity: "base",
       })
       return direction === "asc" ? comparison : -comparison
-    })
-
-    const newCellNodes: Node[] = []
-    let dataIndex = 0
-
-    for (let i = 0; i < allItems.length; i++) {
-      const originalItem = allItems[i]
-      const targetCell = cellData.cells[i]
-
-      if (!targetCell || !originalItem) continue
-
-      let nodeToPlace: Node | null = null
-
-      if (originalItem.isHeader) {
-        // Keep header in its original position
-        nodeToPlace = originalItem.originalNode
-      } else {
-        // Use the next sorted data cell
-        const sortedDataItem = dataItems[dataIndex]
-        nodeToPlace = sortedDataItem?.originalNode || null
-        dataIndex++
-      }
-
-      if (nodeToPlace && targetCell.node) {
-        const cellType = targetCell.node.type
-        const newCellNode = cellType.create(
-          nodeToPlace.attrs,
-          nodeToPlace.content,
-          nodeToPlace.marks
-        )
-        newCellNodes.push(newCellNode)
-      } else {
-        newCellNodes.push(targetCell.node!)
-      }
     }
 
-    // Replace each cell with the new cell (headers preserved, data sorted)
-    // We need to go in reverse order to maintain correct positions
-    const cellsToReplace = [...cellData.cells].reverse()
-    const newNodesToPlace = [...newCellNodes].reverse()
-
-    cellsToReplace.forEach((targetCell, reverseIndex) => {
-      const newNode = newNodesToPlace[reverseIndex]
-      if (newNode && targetCell.node) {
-        // Replace the entire cell node
-        const cellEnd = targetCell.pos + targetCell.node.nodeSize
-        tr.replaceWith(targetCell.pos, cellEnd, newNode)
+    if (resolvedOrientation === "column") {
+      // Column sort: rearrange entire rows based on the sort column's values
+      interface SortableRow {
+        rowNode: Node
+        sortText: string
+        isHeader: boolean
+        isEmpty: boolean
       }
-    })
+
+      const rows: SortableRow[] = []
+      tableNode.forEach((rowNode) => {
+        const cellNode = rowNode.maybeChild(resolvedIndex) ?? null
+        rows.push({
+          rowNode,
+          sortText: getCellSortText(cellNode),
+          isHeader: isCellHeader(cellNode),
+          isEmpty: cellNode ? isCellEmpty(cellNode) : true,
+        })
+      })
+
+      const dataRows = rows.filter((r) => !r.isHeader)
+      if (dataRows.length < 2) return false
+
+      dataRows.sort(compareCells)
+
+      const newRowNodes: Node[] = []
+      let dataIndex = 0
+      for (const row of rows) {
+        if (row.isHeader) {
+          newRowNodes.push(row.rowNode)
+        } else {
+          newRowNodes.push(dataRows[dataIndex].rowNode)
+          dataIndex++
+        }
+      }
+
+      tr.replaceWith(
+        table.start,
+        table.start + tableNode.content.size,
+        Fragment.from(newRowNodes)
+      )
+    } else {
+      // Row sort: rearrange columns within every row based on the sort row's values
+      interface SortableColumn {
+        columnIndex: number
+        sortText: string
+        isHeader: boolean
+        isEmpty: boolean
+      }
+
+      const columns: SortableColumn[] = cellData.cells.map((cellInfo) => ({
+        columnIndex: cellInfo.column,
+        sortText: getCellSortText(cellInfo.node),
+        isHeader: isCellHeader(cellInfo.node),
+        isEmpty: cellInfo.node ? isCellEmpty(cellInfo.node) : true,
+      }))
+
+      const dataCols = columns.filter((c) => !c.isHeader)
+      if (dataCols.length < 2) return false
+
+      dataCols.sort(compareCells)
+
+      // Headers stay in their original positions, data columns fill remaining slots
+      const newColumnOrder: number[] = []
+      let dataColIndex = 0
+      for (const col of columns) {
+        if (col.isHeader) {
+          newColumnOrder.push(col.columnIndex)
+        } else {
+          newColumnOrder.push(dataCols[dataColIndex].columnIndex)
+          dataColIndex++
+        }
+      }
+
+      const newRowNodes: Node[] = []
+      tableNode.forEach((rowNode) => {
+        const cells: Node[] = []
+        rowNode.forEach((cell) => {
+          cells.push(cell)
+        })
+        const reorderedCells = newColumnOrder.map((colIdx) => cells[colIdx])
+        newRowNodes.push(
+          rowNode.type.create(
+            rowNode.attrs,
+            Fragment.from(reorderedCells),
+            rowNode.marks
+          )
+        )
+      })
+
+      tr.replaceWith(
+        table.start,
+        table.start + tableNode.content.size,
+        Fragment.from(newRowNodes)
+      )
+    }
 
     if (tr.docChanged) {
       view.dispatch(tr)
@@ -336,13 +362,17 @@ function shouldShowButton({
   const table = getTable(editor, tablePos)
   if (!table) return false
 
-  const selectionType = getTableSelectionType(
-    editor,
-    index,
-    orientation,
-    tablePos
-  )
-  if (!selectionType) return false
+  // When the handle menu already provides orientation we can skip the
+  // selection-type gate — canSortRowColumn handles the rest.
+  if (!orientation) {
+    const selectionType = getTableSelectionType(
+      editor,
+      index,
+      orientation,
+      tablePos
+    )
+    if (!selectionType) return false
+  }
 
   return hideWhenUnavailable
     ? canSortRowColumn({ editor, index, orientation, tablePos })
