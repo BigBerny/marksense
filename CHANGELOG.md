@@ -1,5 +1,11 @@
 # Changeling
 
+## 3.3.0 — 2026-03-06
+
+### Improved
+
+- Sort entire rows when sorting a table column
+
 ## 3.2.4 — 2026-02-25
 
 ### Improved
