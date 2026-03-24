@@ -381,19 +381,62 @@ export class MarkdownEditorProvider
 
     // --- Watch for external file changes ---
     //
-    // Three complementary mechanisms ensure we catch external edits:
+    // Four complementary mechanisms ensure we catch external edits:
     //
     // 1. FileSystemWatcher — fires for OS-level changes (external terminal,
     //    git checkout, etc.). Also handles some editors that delete + recreate
     //    files (onDidCreate).
     //
-    // 2. workspace.onDidSaveTextDocument — fires when Cursor's built-in
+    // 2. workspace.onDidChangeTextDocument — catches in-memory edits made
+    //    through VS Code's TextDocument API before they are flushed to disk
+    //    (e.g. external agents/extensions that edit without immediate save).
+    //
+    // 3. workspace.onDidSaveTextDocument — fires when Cursor's built-in
     //    agents or other extensions edit & save the file through VS Code's
     //    TextDocument API. The file watcher may not catch these because
     //    VS Code can update its in-memory model before flushing to disk.
     //
-    // 3. onDidChangeViewState — re-reads the file whenever the webview
+    // 4. onDidChangeViewState — re-reads the file whenever the webview
     //    panel gains focus, catching any changes that slipped through.
+    //
+    // All sync paths funnel through applyExternalContent to keep race
+    // handling and webview updates consistent.
+
+    const applyExternalContent = (
+      nextContent: string,
+      markDirty: boolean
+    ) => {
+      if (nextContent === document.content) return;
+
+      // Cancel any pending debounced save so it doesn't overwrite
+      // the external change we're about to sync.
+      if (debounceTimer) clearTimeout(debounceTimer);
+      // Suppress incoming edits briefly — the webview may still have
+      // a debounced "edit" message in flight from before the external
+      // change was applied.
+      suppressEdits = true;
+      setTimeout(() => {
+        suppressEdits = false;
+      }, 500);
+
+      if (markDirty) {
+        // Keep the custom document dirty when the TextDocument changed
+        // in memory but has not been persisted yet.
+        document.content = nextContent;
+        this._onDidChangeCustomDocument.fire({ document });
+      } else {
+        document.revert(nextContent);
+      }
+
+      webviewPanel.webview.postMessage({
+        type: "update",
+        content: nextContent,
+      });
+
+      // External change may be a commit — refresh HEAD cache
+      this.refreshHeadCache(document);
+      if (isGitRepo) this.sendDiffCount(document, webviewPanel);
+    };
 
     const syncFromDisk = async () => {
       try {
@@ -401,31 +444,13 @@ export class MarkdownEditorProvider
           document.uri.fsPath,
           "utf-8"
         );
-        if (diskContent !== document.content) {
-          // Cancel any pending debounced save so it doesn't overwrite
-          // the external change we're about to sync.
-          if (debounceTimer) clearTimeout(debounceTimer);
-          // Suppress incoming edits briefly — the webview may still have
-          // a debounced "edit" message in flight from before the external
-          // change was applied.
-          suppressEdits = true;
-          setTimeout(() => { suppressEdits = false; }, 500);
-
-          document.revert(diskContent);
-          webviewPanel.webview.postMessage({
-            type: "update",
-            content: diskContent,
-          });
-          // External change may be a commit — refresh HEAD cache
-          this.refreshHeadCache(document);
-          this.sendDiffCount(document, webviewPanel);
-        }
+        applyExternalContent(diskContent, false);
       } catch {
         // File may have been deleted
       }
     };
 
-    // (1) OS-level file watcher
+    // (1) OS-level file watcher (disk lifecycle changes)
     const fileDir = vscode.Uri.joinPath(document.uri, "..");
     const fileName = path.basename(document.uri.fsPath);
     const watcher = vscode.workspace.createFileSystemWatcher(
@@ -433,15 +458,26 @@ export class MarkdownEditorProvider
     );
     watcher.onDidChange(syncFromDisk);
     watcher.onDidCreate(syncFromDisk);
+    watcher.onDidDelete(() => {
+      // Keep the UI from showing stale content when the file vanishes.
+      applyExternalContent("", false);
+    });
 
-    // (2) VS Code TextDocument save events (e.g. Cursor agent edits)
+    // (2) In-memory TextDocument edits (before save)
+    const textDocChangeSub = vscode.workspace.onDidChangeTextDocument((evt) => {
+      if (evt.document.uri.toString() !== document.uri.toString()) return;
+      if (evt.contentChanges.length === 0) return;
+      applyExternalContent(evt.document.getText(), evt.document.isDirty);
+    });
+
+    // (3) VS Code TextDocument save events (e.g. Cursor agent edits)
     const textDocSub = vscode.workspace.onDidSaveTextDocument((td) => {
       if (td.uri.toString() === document.uri.toString()) {
         syncFromDisk();
       }
     });
 
-    // (3) Re-read file when panel becomes visible / gains focus
+    // (4) Re-read file when panel becomes visible / gains focus
     const viewStateSub = webviewPanel.onDidChangeViewState(() => {
       if (webviewPanel.visible) {
         syncFromDisk();
@@ -453,6 +489,7 @@ export class MarkdownEditorProvider
       if (debounceTimer) clearTimeout(debounceTimer);
       messageSubscription.dispose();
       watcher.dispose();
+      textDocChangeSub.dispose();
       textDocSub.dispose();
       viewStateSub.dispose();
       this.webviewPanels.delete(uriKey);
