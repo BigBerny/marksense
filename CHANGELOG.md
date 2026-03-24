@@ -1,5 +1,11 @@
 # Changeling
 
+## 3.3.1 — 2026-03-24
+
+### Improved
+
+- Improve external file change detection with additional synchronization method and streamlined content handling
+
 ## 3.3.0 — 2026-03-06
 
 ### Improved
