@@ -1,5 +1,11 @@
 # Changeling
 
+## 3.3.2 — 2026-03-25
+
+### Improved
+
+- Improve word detection and spell-checking logic in Typewise integration
+
 ## 3.3.1 — 2026-03-24
 
 ### Improved
