@@ -1,6 +1,6 @@
 ---
 name: release
-description: Prepare and publish a new release of the Marksense extension. Suggests a version number, updates CHANGELOG.md and package.json/package-lock.json, commits, and creates a GitHub release. Use when the user wants to release, publish, bump version, or create a new version.
+description: Prepare and publish a new release of the Marksense extension. Suggests a version number, updates CHANGELOG.md, README.md, and package.json/package-lock.json, commits, and creates a GitHub release. Use when the user wants to release, publish, bump version, or create a new version.
 ---
 
 # Release Workflow
@@ -93,19 +93,30 @@ Rules:
 - Match the tone and style of existing entries in the file
 - Today's date is available from the system; use it for the date
 
-### Step 5: Commit the version bump
+### Step 5: Review and update README.md
 
-Stage and commit only the version/changelog files.
+Read `README.md` and check whether the release changes require any updates:
+
+- **Features list** — if the release adds, changes, or removes a feature, update the features section to match
+- **Configuration table** — if new settings were added or defaults changed, update the Configuration section
+- **Installation links** — verify URLs point to the correct repository
+- **Offline support tables** — if language support or AI capabilities changed, update the tables
+
+For patch releases with only internal improvements, the README typically won't need changes — skip this step if nothing is user-facing.
+
+### Step 6: Commit the version bump
+
+Stage and commit only the version/changelog/README files.
 
 > **Note:** Cursor IDE may automatically append a `Co-authored-by: Cursor` trailer to agent commits. To prevent this, disable the setting at **Cursor Settings → Agents → Attribution** before running the release.
 
 ```bash
-git add package.json package-lock.json CHANGELOG.md
+git add package.json package-lock.json CHANGELOG.md README.md
 git commit -m "chore: bump version to <version>"
 git push origin main
 ```
 
-### Step 6: Create the release
+### Step 7: Create the release
 
 Run the release script which builds, packages, tags, and creates the GitHub release:
 

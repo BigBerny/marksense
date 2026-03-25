@@ -14,12 +14,13 @@
 ## Features
 
 - **Notion-like editing** — full block-based editor with slash commands, drag & drop, floating toolbars, and rich formatting
+- **Source mode** — switch to a CodeMirror-based Markdown editor for direct editing alongside the rich editor
 - **Instant autocorrect** — spellcheck runs locally via WASM, no network or API token needed; grammar correction available with a [Typewise](https://www.typewise.app) API token
 - **Inline predictions** — sentence completion powered by [Typewise](https://www.typewise.app) cloud API
-- **Interactive tables** — use toggleable checkboxes and dropdowns for select or multiselect options, all within valid Markdown.
+- **Interactive tables** — use toggleable checkboxes, dropdowns, and sortable columns for select or multiselect options, all within valid Markdown
 - **Frontmatter panel** — edit document metadata (YAML frontmatter) within the UI
 - **Image upload** — drag & drop or click to upload images; files are saved to an `images/` folder next to the Markdown file and rendered inline
-- **Git diff viewer** — inline change highlighting against the last commit
+- **Git diff viewer** — inline change highlighting against the last commit with accept/reject controls for individual chunks
 - **Dark / light mode** — follows your VS Code theme
 - **Emoji, mentions, tables, task lists, code blocks, math, and more**
 
@@ -27,14 +28,14 @@
 
 ### From `.vsix` file
 
-1. Download the latest `marksense-x.x.x.vsix` from the [Releases](https://github.com/janisberneker/marksense/releases) page
+1. Download the latest `marksense-x.x.x.vsix` from the [Releases](https://github.com/BigBerny/marksense/releases) page
 2. In VS Code / Cursor, open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`)
 3. Run **Extensions: Install from VSIX…** and select the downloaded file
 
 ### From source
 
 ```bash
-git clone https://github.com/janisberneker/marksense.git
+git clone https://github.com/BigBerny/marksense.git
 cd marksense
 npm install
 npm run build
@@ -44,7 +45,7 @@ Then press **F5** to launch the Extension Development Host.
 
 ## Usage
 
-Open any `.md` or `.mdx` file, then right-click the editor tab and choose **Reopen Editor With… > Marksense Editor**.
+Open any `.md`, `.mdx`, or `.markdown` file, then right-click the editor tab and choose **Reopen Editor With… > Marksense Editor**.
 
 ### Making Marksense the default editor
 
@@ -103,7 +104,7 @@ The `marksense.aiProvider` setting controls how local and cloud AI are combined:
 
 | Feature | Offline | Cloud (with token) |
 | --- | --- | --- |
-| Spellcheck / autocorrect | Yes (en, de, fr) | Yes |
+| Spellcheck / autocorrect | Yes (en, de) | Yes |
 | Sentence completion | Yes (English only) | Yes |
 | Language detection | Yes | — |
 | Grammar correction | No | Yes |
