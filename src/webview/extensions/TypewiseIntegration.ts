@@ -115,13 +115,20 @@ function getWordRangeAtPos(state: EditorState, pos: number): { from: number; to:
     const blockText = state.doc.textBetween(blockStart, blockEnd, "")
     const posInBlock = pos - blockStart
 
-    let wordStart = posInBlock
-    let wordEnd = posInBlock
-    while (wordStart > 0 && /\w/.test(blockText[wordStart - 1])) wordStart--
-    while (wordEnd < blockText.length && /\w/.test(blockText[wordEnd])) wordEnd++
-
-    if (wordStart === wordEnd) return null
-    return { from: blockStart + wordStart, to: blockStart + wordEnd }
+    // Match words including contractions (e.g. didn't, can't, it's).
+    // \w+ followed by zero or more (apostrophe + \w+) groups so that
+    // apostrophes between letters are treated as word-internal.
+    const wordRegex = /\w+(?:['\u2019]\w+)*/g
+    let match
+    while ((match = wordRegex.exec(blockText)) !== null) {
+      const start = match.index
+      const end = start + match[0].length
+      if (posInBlock >= start && posInBlock <= end) {
+        return { from: blockStart + start, to: blockStart + end }
+      }
+      if (match.index > posInBlock) break
+    }
+    return null
   } catch { return null }
 }
 
@@ -224,6 +231,9 @@ export const TypewiseIntegration = Extension.create<TypewiseOptions>({
     // Prevents view.update (2s) from overwriting a faster grammar schedule
     // set by handleTextInput (800ms) in the same transaction cycle.
     let grammarScheduledFast = false
+    // Prevents cursor-move spell-check from duplicating a check already
+    // triggered by handleTextInput in the same transaction cycle.
+    let spellCheckScheduledByInput = false
 
     // ── Suppress hover popup until mouse actually moves ───────────────
     // After an auto-correction the browser fires mouseover on the new
@@ -332,17 +342,37 @@ export const TypewiseIntegration = Extension.create<TypewiseOptions>({
 
         const topScore = topSuggestion.score ?? 0
         const replacementWord = topSuggestion.correction
-        console.debug("[Typewise] correction result:", { originalWord, topSuggestion: replacementWord, topScore, inDict: data.is_in_dictionary_case_insensitive, suggestions: data.suggestions?.map((s: any) => `${s.correction}(${s.score?.toFixed(3)})`) })
+
+        // Extend replacement range past any trailing apostrophe + letters
+        // when the correction is a contraction, to avoid orphaned
+        // apostrophes (e.g. "did'" + correction "didn't" → replace
+        // "did'" not just "did").
+        if (replacementWord.includes("'") || replacementWord.includes("\u2019")) {
+          if (wordTo < curState.doc.content.size) {
+            const charAfter = curState.doc.textBetween(wordTo, wordTo + 1, "")
+            if (charAfter === "'" || charAfter === "\u2019") {
+              wordTo++
+              while (wordTo < curState.doc.content.size) {
+                const ch = curState.doc.textBetween(wordTo, wordTo + 1, "")
+                if (!/\w/.test(ch)) break
+                wordTo++
+              }
+            }
+          }
+        }
+        const actualOriginal = curState.doc.textBetween(wordFrom, wordTo, "")
+
+        console.debug("[Typewise] correction result:", { originalWord: actualOriginal, topSuggestion: replacementWord, topScore, inDict: data.is_in_dictionary_case_insensitive, suggestions: data.suggestions?.map((s: any) => `${s.correction}(${s.score?.toFixed(3)})`) })
 
         // Auto-correct: high-confidence suggestion (score > 0.5)
-        if (topScore > 0.5 && replacementWord !== originalWord) {
+        if (topScore > 0.5 && replacementWord !== actualOriginal) {
           const correction: CorrectionEntry = {
             id: nextCorrectionId(),
             from: wordFrom,
             to: wordFrom + replacementWord.length,
             type: "auto",
             source: "word",
-            originalValue: originalWord,
+            originalValue: actualOriginal,
             currentValue: replacementWord,
             suggestions: data.suggestions || [],
           }
@@ -353,14 +383,14 @@ export const TypewiseIntegration = Extension.create<TypewiseOptions>({
           tr.setMeta(typewisePluginKey, { type: "add-correction", correction })
           tr.setMeta("addToHistory", false)
           suppressHoverUntilMove = true
-          console.debug("[Typewise] → auto-corrected:", originalWord, "→", replacementWord)
+          console.debug("[Typewise] → auto-corrected:", actualOriginal, "→", replacementWord)
           view.dispatch(tr)
           return
         }
 
         // Manual correction: word is misspelled (not in dictionary).
         // Show a red underline; include alternatives with score > 0.05 if available.
-        const alternatives = (data.suggestions || []).filter(s => s.correction !== originalWord && (s.score ?? 0) > 0.05)
+        const alternatives = (data.suggestions || []).filter(s => s.correction !== actualOriginal && (s.score ?? 0) > 0.05)
 
         const ps = typewisePluginKey.getState(view.state)
         const hasOverlap = ps?.corrections.some(c => c.from < wordTo && c.to > wordFrom)
@@ -372,15 +402,15 @@ export const TypewiseIntegration = Extension.create<TypewiseOptions>({
           to: wordTo,
           type: "manual",
           source: "word",
-          originalValue: originalWord,
-          currentValue: originalWord,
+          originalValue: actualOriginal,
+          currentValue: actualOriginal,
           suggestions: alternatives,
         }
 
         const manualTr = view.state.tr.setMeta(typewisePluginKey, { type: "add-correction", correction: manualCorrection })
         manualTr.setMeta("addToHistory", false)
         suppressHoverUntilMove = true
-        console.debug("[Typewise] → manual correction:", originalWord, "alternatives:", alternatives.map((s: any) => `${s.correction}(${s.score?.toFixed(3)})`))
+        console.debug("[Typewise] → manual correction:", actualOriginal, "alternatives:", alternatives.map((s: any) => `${s.correction}(${s.score?.toFixed(3)})`))
         view.dispatch(manualTr)
       } catch (err: any) {
         console.debug("[Typewise SDK] correction error:", err)
@@ -1051,6 +1081,7 @@ export const TypewiseIntegration = Extension.create<TypewiseOptions>({
 
             if (sentenceText.trim().length >= 2) {
               checkFinalWord(sentenceText, blockStart)
+              spellCheckScheduledByInput = true
             }
           }
 
@@ -1096,7 +1127,7 @@ export const TypewiseIntegration = Extension.create<TypewiseOptions>({
             // ── Spell-check when cursor moves to a different word ─────
             // Compare by word start position only — the end shifts as the
             // user types more characters, which is still the same word.
-            if (opts.autocorrect) {
+            if (opts.autocorrect && !spellCheckScheduledByInput) {
               const prevWord = getWordRangeAtPos(prevState, prevAnchor)
               const newWord = getWordRangeAtPos(view.state, newAnchor)
               const leftWord = prevWord && (
@@ -1104,16 +1135,27 @@ export const TypewiseIntegration = Extension.create<TypewiseOptions>({
                 newWord.from !== prevWord.from
               )
               if (leftWord) {
-                try {
-                  const $prev = prevState.doc.resolve(prevAnchor)
-                  const prevBlockStart = $prev.start()
-                  const textUpToWord = prevState.doc.textBetween(prevBlockStart, prevWord.to, "")
-                  if (textUpToWord.trim().length >= 2) {
-                    checkFinalWord(textUpToWord + " ", prevBlockStart)
-                  }
-                } catch { /* position may be invalid after drastic doc change */ }
+                // Don't trigger if the cursor landed right after an apostrophe
+                // — the user may be mid-contraction (e.g. didn' → didn't).
+                // The word will be checked once the next real boundary is typed.
+                let midContraction = false
+                if (newAnchor > 0 && newAnchor <= view.state.doc.content.size) {
+                  const ch = view.state.doc.textBetween(newAnchor - 1, newAnchor, "")
+                  if (ch === "'" || ch === "\u2019") midContraction = true
+                }
+                if (!midContraction) {
+                  try {
+                    const $prev = prevState.doc.resolve(prevAnchor)
+                    const prevBlockStart = $prev.start()
+                    const textUpToWord = prevState.doc.textBetween(prevBlockStart, prevWord.to, "")
+                    if (textUpToWord.trim().length >= 2) {
+                      checkFinalWord(textUpToWord + " ", prevBlockStart)
+                    }
+                  } catch { /* position may be invalid after drastic doc change */ }
+                }
               }
             }
+            spellCheckScheduledByInput = false
 
             // ── Idle spell-check: check current word after 5 s ────────
             if (idleSpellTimer) clearTimeout(idleSpellTimer)

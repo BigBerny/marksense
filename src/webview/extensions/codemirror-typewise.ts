@@ -336,13 +336,17 @@ function getWordRangeAtPos(state: EditorState, pos: number): { from: number; to:
   const lineText = line.text
   const posInLine = pos - line.from
 
-  let wordStart = posInLine
-  let wordEnd = posInLine
-  while (wordStart > 0 && /\w/.test(lineText[wordStart - 1])) wordStart--
-  while (wordEnd < lineText.length && /\w/.test(lineText[wordEnd])) wordEnd++
-
-  if (wordStart === wordEnd) return null
-  return { from: line.from + wordStart, to: line.from + wordEnd }
+  const wordRegex = /\w+(?:['\u2019]\w+)*/g
+  let match
+  while ((match = wordRegex.exec(lineText)) !== null) {
+    const start = match.index
+    const end = start + match[0].length
+    if (posInLine >= start && posInLine <= end) {
+      return { from: line.from + start, to: line.from + end }
+    }
+    if (match.index > posInLine) break
+  }
+  return null
 }
 
 function getSentenceAtPos(state: EditorState, pos: number): { text: string; from: number; to: number } | null {
@@ -408,6 +412,8 @@ function createTypewisePlugin(opts: CMTypewiseOptions) {
     private lastInput = ""
 
     update(update: ViewUpdate) {
+      let spellCheckTriggered = false
+
       if (update.docChanged) {
         // Detect typed character
         let insertedText = ""
@@ -424,6 +430,7 @@ function createTypewisePlugin(opts: CMTypewiseOptions) {
             const { text, blockStart } = getTextBeforeCursor(update.state)
             if (text.trim().length >= 2) {
               this.checkFinalWord(update.view, text, blockStart)
+              spellCheckTriggered = true
             }
           }
 
@@ -468,7 +475,7 @@ function createTypewisePlugin(opts: CMTypewiseOptions) {
       }
 
       // ── Spell-check when cursor moves to a different word ─────
-      if (opts.autocorrect) {
+      if (opts.autocorrect && !spellCheckTriggered) {
         const prevAnchor = update.startState.selection.main.head
         const newAnchor = update.state.selection.main.head
         if (prevAnchor !== newAnchor) {
@@ -476,10 +483,17 @@ function createTypewisePlugin(opts: CMTypewiseOptions) {
           const newWord = getWordRangeAtPos(update.state, newAnchor)
           const leftWord = prevWord && (!newWord || newWord.from !== prevWord.from)
           if (leftWord) {
-            const blockStart = getBlockStartAt(update.startState, prevWord.from)
-            const textUpToWord = update.startState.sliceDoc(blockStart, prevWord.to)
-            if (textUpToWord.trim().length >= 2) {
-              this.checkFinalWord(update.view, textUpToWord + " ", blockStart)
+            let midContraction = false
+            if (newAnchor > 0 && newAnchor <= update.state.doc.length) {
+              const ch = update.state.sliceDoc(newAnchor - 1, newAnchor)
+              if (ch === "'" || ch === "\u2019") midContraction = true
+            }
+            if (!midContraction) {
+              const blockStart = getBlockStartAt(update.startState, prevWord.from)
+              const textUpToWord = update.startState.sliceDoc(blockStart, prevWord.to)
+              if (textUpToWord.trim().length >= 2) {
+                this.checkFinalWord(update.view, textUpToWord + " ", blockStart)
+              }
             }
           }
         }
@@ -574,15 +588,30 @@ function createTypewisePlugin(opts: CMTypewiseOptions) {
         const topScore = topSuggestion.score ?? 0
         const replacementWord = topSuggestion.correction
 
+        if (replacementWord.includes("'") || replacementWord.includes("\u2019")) {
+          if (wordTo < view.state.doc.length) {
+            const charAfter = view.state.sliceDoc(wordTo, wordTo + 1)
+            if (charAfter === "'" || charAfter === "\u2019") {
+              wordTo++
+              while (wordTo < view.state.doc.length) {
+                const ch = view.state.sliceDoc(wordTo, wordTo + 1)
+                if (!/\w/.test(ch)) break
+                wordTo++
+              }
+            }
+          }
+        }
+        const actualOriginal = view.state.sliceDoc(wordFrom, wordTo)
+
         // Auto-correct: high-confidence suggestion (score > 0.5)
-        if (topScore > 0.5 && replacementWord !== originalWord && !isCasingOnlyChange(originalWord, replacementWord)) {
+        if (topScore > 0.5 && replacementWord !== actualOriginal && !isCasingOnlyChange(actualOriginal, replacementWord)) {
           const correction: CorrectionEntry = {
             id: nextCorrectionId(),
             from: wordFrom,
             to: wordFrom + replacementWord.length,
             type: "auto",
             source: "word",
-            originalValue: originalWord,
+            originalValue: actualOriginal,
             currentValue: replacementWord,
             suggestions: data.suggestions || [],
           }
@@ -598,7 +627,7 @@ function createTypewisePlugin(opts: CMTypewiseOptions) {
 
         // Manual correction: word is misspelled (not in dictionary).
         // Show a red underline; include alternatives with score > 0.05 if available.
-        const alternatives = (data.suggestions || []).filter(s => s.correction !== originalWord && (s.score ?? 0) > 0.05)
+        const alternatives = (data.suggestions || []).filter(s => s.correction !== actualOriginal && (s.score ?? 0) > 0.05)
 
         const manualCorrection: CorrectionEntry = {
           id: nextCorrectionId(),
@@ -606,8 +635,8 @@ function createTypewisePlugin(opts: CMTypewiseOptions) {
           to: wordTo,
           type: "manual",
           source: "word",
-          originalValue: originalWord,
-          currentValue: originalWord,
+          originalValue: actualOriginal,
+          currentValue: actualOriginal,
           suggestions: alternatives,
         }
 
