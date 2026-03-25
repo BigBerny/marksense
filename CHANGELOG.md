@@ -1,5 +1,20 @@
 # Changelog
 
+## 3.3.3 — 2026-03-25
+
+### Improved
+
+- Update README feature descriptions for source mode, sortable columns, accept/reject diff controls, and `.markdown` file support
+
+### Fixed
+
+- Fix typo in CHANGELOG heading
+
+### Changed
+
+- Update repository URLs to new GitHub location
+- Update offline spellcheck language support (remove French)
+
 ## 3.3.2 — 2026-03-25
 
 ### Improved
